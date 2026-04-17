@@ -93,7 +93,7 @@ async def scrape_bulk_products(product_urls: List[str]):
             except Exception as e:
                 results.append(
                     {"product_url": product_url, "status": "error", "message": "An unexpected error occurred"})
-            await asyncio.sleep(random.uniform(1, 2))
+            await asyncio.sleep(random.uniform(2, 4))
 
         return {"results": results}
     finally:

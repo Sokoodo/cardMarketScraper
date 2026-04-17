@@ -19,3 +19,5 @@
 
 7. Run the Application
   uvicorn main:app --reload
+
+8. go to http://127.0.0.1:8000/docs for APIs doc

@@ -26,4 +26,4 @@ alembic.ini
 config.py
 environment.env
 
-carmarket_page_samples
+carmarket_page_samples/

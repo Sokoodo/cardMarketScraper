@@ -1,13 +1,15 @@
+from collections.abc import Iterable
+
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.wait import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
 
-def calculate_final_prices(price_elements):
+def calculate_final_prices(price_texts: Iterable[str]) -> tuple[float, float, float]:
     prices = []
-    for element in price_elements:
+    for text in price_texts:
         try:
-            price_text = element.text.replace(".", "").replace(",", ".").replace("€", "").strip()
+            price_text = text.replace(".", "").replace(",", ".").replace("€", "").strip()
             price = float(price_text)
             prices.append(price)
         except ValueError:
@@ -50,11 +52,11 @@ def try_table_expansion(driver):
             "Pulsante di espansione non è stato trovato. Procedo senza espandere la tabella.")
 
 
-def sum_table_availabilities(availabilities_from_table):
+def sum_table_availabilities(availability_texts: Iterable[str]) -> int:
     final_availability = 0
-    for av in availabilities_from_table:
+    for text in availability_texts:
         try:
-            final_availability += int(av.text)
+            final_availability += int(text)
         except ValueError:
             continue
     return final_availability

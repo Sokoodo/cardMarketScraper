@@ -5,6 +5,8 @@ class ScrapingSelectorsEnum(Enum):
     PRODUCT_NAME = "div.page-title-container > div.flex-fill > h1"
     SEALED_TOTAL_AVAILABILITY = "#tabContent-info > div > div > div > div.info-list-container > dl > dd:nth-child(3)"
     SINGLES_TOTAL_AVAILABILITY = "#tabContent-info > div > div > div > div.info-list-container > dl > dd:nth-child(12)"
+    PRODUCT_INFO = "#tabContent-info .info-list-container dl"
+    OFFER_ROWS = "#table .table-body > .article-row"
     TABLE_PRICES = "div.col-offer > div.price-container > div > div > span"
     TABLE_AVAILABILITIES = "div.col-offer > div.amount-container > span"
     SEALED_IMAGE = "#image > div > img"

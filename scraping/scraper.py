@@ -1,25 +1,38 @@
+import json
 import logging
 import random
-import requests
-
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from io import BytesIO
+
+import requests
+from bs4 import BeautifulSoup
 from PIL import Image
 from selenium import webdriver
-from selenium.common import NoSuchElementException, TimeoutException
-from selenium.webdriver.common.by import By
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
-from selenium.webdriver.support import expected_conditions as EC
-from bs4 import BeautifulSoup
 
-from scraping.scraper_utilities import calculate_final_prices, sum_table_availabilities
-from scraping.scraping_selectors import ScrapingSelectorsEnum
+from scraping.measurement import measure
+from scraping.product_parser import ProductPageParseError, parse_product_page
+from scraping.request_policy import (
+    CHALLENGE_SELECTOR, CHALLENGE_TITLES, ScrapeRequestError, ScrapeStopped,
+    check_cooldown, check_http_response, run_with_retry, stop_for_challenge,
+)
+from scraping.scraping_selectors import ScrapingSelectorsEnum as Selectors
 from utilities.common import ProductPartialParams
 from fake_useragent import UserAgent
 
 logging.basicConfig(level=logging.INFO)
+
+PAGE_LOAD_TIMEOUT = 30
+OFFER_TIMEOUT = 10
+IMAGE_TIMEOUT = (5, 15)
+TRANSIENT_NAVIGATION_ERRORS = (
+    "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED", "net::ERR_TIMED_OUT", "net::ERR_CONNECTION_TIMED_OUT",
+)
 
 ua = UserAgent()
 user_agents = [
@@ -34,138 +47,163 @@ def get_random_user_agent():
     return random.choice(user_agents)
 
 
-def setup_driver():
+def setup_driver() -> webdriver.Chrome:
     user_agent = get_random_user_agent()
     options = Options()
-    options.add_argument("--start-maximized")
+    options.add_argument("--headless=new")
+    options.add_argument("--window-size=1920,1080")
     options.add_argument(f"user-agent={user_agent}")
+    options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
     return webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
 
 
-def wait_for_element(driver, selector, timeout=10):
+@contextmanager
+def open_product_browser() -> Iterator[webdriver.Chrome]:
+    check_cooldown()
+    with measure("chrome_start"):
+        try:
+            driver = setup_driver()
+        except (OSError, ValueError, requests.exceptions.RequestException, WebDriverException) as exc:
+            logging.error("Chrome startup failed (%s)", type(exc).__name__)
+            raise ScrapeStopped("Avvio di Chrome non riuscito.", status_code=503, reason="browser_start") from exc
     try:
-        return WebDriverWait(driver, timeout).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-        )
-    except TimeoutException:
-        logging.error(f"Element with selector {selector} not found within {timeout} seconds.")
+        yield driver
+    finally:
+        with measure("chrome_close"):
+            driver.quit()
+
+
+def fetch_product_data(
+    product_data: ProductPartialParams, *, download_image: bool = True, driver: webdriver.Chrome | None = None
+) -> dict[str, object]:
+    check_cooldown()
+    with (open_product_browser() if driver is None else nullcontext(driver)) as active_driver:
+        html = load_product_page(active_driver, product_data.url)
+
+    try:
+        with measure("parse_html"):
+            result, image_url = parse_product_page(html, product_data)
+    except ProductPageParseError as exc:
+        logging.error("Could not parse product page: %s", exc)
+        raise
+
+    result["image"] = get_product_image(image_url) if download_image else None
+    logging.info(f"Product data: {result}")
+    return result
+
+
+def load_product_page(driver: webdriver.Chrome, url: str) -> str:
+    driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
+    run_with_retry(lambda: navigate_product_page(driver, url))
+    complete_offer = (
+        f"{Selectors.OFFER_ROWS.value}"
+        f":has({Selectors.TABLE_PRICES.value}):has({Selectors.TABLE_AVAILABILITIES.value})"
+    )
+    try:
+        with measure("offer_wait"):
+            WebDriverWait(driver, OFFER_TIMEOUT).until(lambda browser: product_page_ready(browser, complete_offer))
+    except TimeoutException as exc:
+        raise ScrapeRequestError("Tabella delle offerte non disponibile entro il timeout.", status_code=504) from exc
+    with measure("html_snapshot"):
+        return driver.page_source
+
+
+def navigate_product_page(driver: webdriver.Chrome, url: str) -> None:
+    navigation_error = None
+    with measure("navigation"):
+        try:
+            driver.get(url)
+        except TimeoutException as exc:
+            navigation_error = exc
+        except WebDriverException as exc:
+            if not any(code in (exc.msg or "") for code in TRANSIENT_NAVIGATION_ERRORS):
+                raise
+            navigation_error = exc
+
+        status, headers = main_document_response(driver)
+        challenge = bool((status >= 400 or navigation_error) and get_page_state(driver) == "challenge")
+        check_http_response(status, headers, product_page=True, challenge=challenge)
+        if isinstance(navigation_error, TimeoutException):
+            raise ScrapeRequestError("Caricamento di Cardmarket scaduto.", status_code=504, retryable=True) from navigation_error
+        if navigation_error is not None:
+            raise ScrapeRequestError("Connessione a Cardmarket interrotta.", retryable=True) from navigation_error
+
+
+def main_document_response(driver: webdriver.Chrome) -> tuple[int, dict[str, str]]:
+    frame = driver.execute_cdp_cmd("Page.getFrameTree", {})["frameTree"]["frame"]
+    for entry in reversed(driver.get_log("performance")):
+        event = json.loads(entry["message"])["message"]
+        if event["method"] != "Network.responseReceived":
+            continue
+        params = event["params"]
+        if (params.get("type") == "Document" and params.get("frameId") == frame["id"]
+                and params.get("loaderId") == frame["loaderId"]):
+            response = params["response"]
+            return response["status"], response["headers"]
+    return 0, {}
+
+
+def get_page_state(driver: webdriver.Chrome, complete_offer: str | None = None) -> str:
+    return driver.execute_script(
+        """
+        const [challengeSelector, challengeTitles, offerSelector] = arguments;
+        if (document.querySelector(challengeSelector) || challengeTitles.includes(document.title.trim().toLowerCase())) {
+            return 'challenge';
+        }
+        return offerSelector && document.querySelector(offerSelector) ? 'ready' : 'waiting';
+        """,
+        CHALLENGE_SELECTOR, list(CHALLENGE_TITLES), complete_offer,
+    )
+
+
+def product_page_ready(driver: webdriver.Chrome, complete_offer: str) -> bool:
+    state = get_page_state(driver, complete_offer)
+    if state == "challenge":
+        raise stop_for_challenge()
+    return state == "ready"
+
+
+def get_product_image(image_url: str | None) -> bytes | None:
+    if image_url is None:
+        logging.warning("Image element not found")
+        return None
+
+    headers = {
+        "User-Agent": get_random_user_agent(),
+        "Referer": "https://www.cardmarket.com/it/Pokemon",
+    }
+    try:
+        content = run_with_retry(lambda: download_product_image(image_url, headers))
+    except ScrapeStopped:
+        raise
+    except ScrapeRequestError as exc:
+        logging.warning("Image download failed: %s", exc)
+        return None
+
+    try:
+        with measure("image_encode"), Image.open(BytesIO(content)) as image, BytesIO() as buffer:
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+    except (OSError, ValueError) as exc:
+        logging.error("Error processing image: %s", exc)
         return None
 
 
-def fetch_product_data(product_data: ProductPartialParams):
-    with setup_driver() as driver:
-        driver.get(product_data.url)
-        try:
-            set_name = ""
-            card_number = 0
-            pokemon_species = ""
+def download_product_image(image_url: str, headers: dict[str, str]) -> bytes:
+    try:
+        with measure("image_download"):
+            response = requests.get(image_url, headers=headers, allow_redirects=True, timeout=IMAGE_TIMEOUT)
+    except requests.exceptions.SSLError as exc:
+        raise ScrapeRequestError("Verifica TLS dell’immagine fallita.") from exc
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        raise ScrapeRequestError("Connessione al server delle immagini interrotta.", retryable=True) from exc
 
-            product_title = get_product_title(driver, ScrapingSelectorsEnum.PRODUCT_NAME.value)
-            product_subtitle = get_product_subtitle(driver, ScrapingSelectorsEnum.PRODUCT_NAME.value)
-            final_average, min_price, max_price = get_price_data(driver, ScrapingSelectorsEnum.TABLE_PRICES.value)
-            table_availability = get_table_availability(driver, ScrapingSelectorsEnum.TABLE_AVAILABILITIES.value)
-
-            if product_data.product_type == "Singles":
-                set_name = get_text_from_element(driver, ScrapingSelectorsEnum.SET_NAME.value)
-                card_number = get_text_from_element(driver, ScrapingSelectorsEnum.CARD_NUMBER.value)
-                product_image = get_product_image(driver, ScrapingSelectorsEnum.SINGLES_IMAGE.value)
-                if product_data.tcg_name == "Pokemon":  # gestire ste cose se non è pokemon che so diverse
-                    pokemon_species = get_text_from_element(driver, ScrapingSelectorsEnum.POKEMON_SPECIES.value)
-                    total_availability = get_total_availability(driver,
-                                                                ScrapingSelectorsEnum.SINGLES_TOTAL_AVAILABILITY.value)
-            else:
-                product_image = get_product_image(driver, ScrapingSelectorsEnum.SEALED_IMAGE.value)
-                total_availability = get_total_availability(driver,
-                                                            ScrapingSelectorsEnum.SEALED_TOTAL_AVAILABILITY.value)
-
-            product_data = {
-                "id_url": product_data.url,
-                "product_name": product_data.product_name,
-                "title": product_title or "",
-                "subtitle": product_subtitle or "",
-                "image": product_image,
-                "product_type": product_data.product_type,
-                "set_name": set_name or "",
-                "card_number": card_number or "",
-                "language": product_data.language,
-                "condition": product_data.condition or "",
-                "tcg_name": product_data.tcg_name,
-                "pokemon_species": pokemon_species or "",
-                "avg_price": final_average,
-                "min_price": min_price,
-                "detailed_availability": table_availability,
-                "total_availability": total_availability,
-                "max_price": max_price
-            }
-
-            logging.info(f"Product data: {product_data}")
-            return product_data
-        except (NoSuchElementException, TimeoutException) as e:
-            logging.error(f"An error occurred during scraping: {e}")
-
-
-def get_product_title(driver, selector):
-    h1_element = wait_for_element(driver, selector)
-    if h1_element:
-        clean_title_text = h1_element.get_attribute("innerHTML").split("<span")[0].strip()
-        return clean_title_text
-    return ""
-
-
-def get_product_subtitle(driver, selector):
-    h1_element = wait_for_element(driver, selector)
-    if h1_element:
-        soup = BeautifulSoup(h1_element.get_attribute("innerHTML"), 'html.parser')
-        subtitle_text = soup.find('span').get_text().strip()
-        return subtitle_text
-    return ""
-
-
-def get_text_from_element(driver, selector):
-    element = wait_for_element(driver, selector)
-    return element.text if element else ""
-
-
-def get_product_image(driver, selector):
-    h1_element = wait_for_element(driver, selector)
-    if h1_element:
-        image_url = h1_element.get_attribute("src")
-        headers = {
-            'User-Agent': get_random_user_agent(),
-            'Referer': 'https://www.cardmarket.com/it/Pokemon'
-        }
-        response = requests.get(image_url, headers=headers, allow_redirects=True)
-
-        if response.status_code == 200:
-            try:
-                image_data = response.content
-                image = Image.open(BytesIO(image_data))
-                byte_io = BytesIO()
-                image.save(byte_io, format='PNG')  # You can change the format to suit your need (e.g., 'JPEG', 'PNG')
-
-                return byte_io.getvalue()
-            except Exception as e:
-                logging.error(f"Error processing image from {image_url}: {e}")
-                return ""
-    logging.warning("Image element not found")
-    return ""
-
-
-def get_total_availability(driver, selector):
-    element = wait_for_element(driver, selector)
-    return element.text if element else ""
-
-
-def get_price_data(driver, selector):
-    price_elements = WebDriverWait(driver, 10).until(
-        EC.presence_of_all_elements_located((By.CSS_SELECTOR, selector))
-    )
-    final_average, minimum_price, max_price = calculate_final_prices(price_elements)
-    return final_average, minimum_price, max_price
-
-
-def get_table_availability(driver, selector):
-    availability_elements = WebDriverWait(driver, 10).until(
-        EC.presence_of_all_elements_located((By.CSS_SELECTOR, selector))
-    )
-    return sum_table_availabilities(availability_elements)
+    challenge = False
+    if "text/html" in response.headers.get("Content-Type", "").lower():
+        page = BeautifulSoup(response.content, "html.parser")
+        title = page.title.get_text(strip=True).lower() if page.title else ""
+        challenge = title in CHALLENGE_TITLES or page.select_one(CHALLENGE_SELECTOR) is not None
+    check_http_response(response.status_code, response.headers, product_page=False, challenge=challenge)
+    if response.status_code != 200:
+        raise ScrapeRequestError(f"Il server delle immagini ha risposto con HTTP {response.status_code}.")
+    return response.content

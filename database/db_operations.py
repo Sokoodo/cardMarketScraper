@@ -1,59 +1,91 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
 from database.models.models import Product, ScrapeData
+from sqlalchemy import func, insert, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 import logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+ProductBatch = dict[str, tuple[datetime, dict[str, object]]]
 
 
-def save_product_data(session: Session, product_data: dict):
+def get_recent_scrape_urls(session: Session, product_urls: list[str], since: datetime) -> set[str]:
+    statement = select(ScrapeData.product_id_url).where(
+        ScrapeData.product_id_url.in_(product_urls), ScrapeData.scrape_date >= since
+    ).distinct()
+    return set(session.scalars(statement))
+
+
+def get_product_urls_with_images(session: Session, product_urls: list[str]) -> set[str]:
+    if not product_urls:
+        return set()
+
+    statement = select(Product.id_url).where(Product.id_url.in_(product_urls), func.length(Product.image) > 0)
+    return set(session.scalars(statement))
+
+
+def save_product_data(session: Session, product_data: dict) -> None:
+    scrape_date = datetime.now(timezone.utc).replace(tzinfo=None)
+    save_product_batch(session, {product_data["id_url"]: (scrape_date, product_data)})
+
+
+def save_product_batch(session: Session, batch: ProductBatch) -> None:
+    if not batch:
+        return
+
+    # Overlapping transactions acquire conflicting product rows in the same order.
+    products = [
+        {
+            "id_url": url,
+            "product_name": data["product_name"],
+            "title": data["title"],
+            "subtitle": data["subtitle"],
+            "image": data["image"],
+            "product_type": data["product_type"],
+            "set_name": data["set_name"],
+            "card_number": data["card_number"],
+            "language": data["language"],
+            "condition": data["condition"],
+            "tcg_name": data["tcg_name"],
+            "pokemon_species": data["pokemon_species"],
+            "in_my_collection": False,
+        }
+        for url, (_, data) in sorted(batch.items())
+    ]
+    history = [
+        {
+            "product_id_url": url,
+            "scrape_date": scrape_date,
+            "total_availability": data["total_availability"],
+            "detailed_availability": data["detailed_availability"],
+            "min_price": data["min_price"],
+            "max_price": data["max_price"],
+            "avg_price": data["avg_price"],
+        }
+        for url, (scrape_date, data) in batch.items()
+    ]
+
+    product_table = Product.__table__
+    product_insert = pg_insert(product_table).values(products)
+    products_upsert = product_insert.on_conflict_do_update(
+        index_elements=[product_table.c.id_url],
+        set_={"image": product_insert.excluded.image},
+        where=(func.coalesce(func.length(product_table.c.image), 0) == 0)
+        & (func.length(product_insert.excluded.image) > 0),
+    )
+
     try:
-        product = session.query(Product).filter_by(id_url=product_data['id_url']).first()
-
-        if not product:
-            product = Product(
-                id_url=product_data['id_url'],
-                product_name=product_data['product_name'],
-                title=product_data['title'],
-                subtitle=product_data['subtitle'],
-                image=product_data['image'],
-                product_type=product_data['product_type'],
-                set_name=product_data['set_name'],
-                card_number=product_data['card_number'],
-                language=product_data['language'],
-                condition=product_data['condition'],
-                tcg_name=product_data['tcg_name'],
-                pokemon_species=product_data['pokemon_species'],
-                in_my_collection=False
-            )
-            session.add(product)
-            session.commit()
-            logger.info("New product added to the database with ID: %s", product_data['id_url'])
-        else:
-            logger.info("Existing product not Updated: %s", product_data['id_url'])
-
-        scrape_data = ScrapeData(
-            product_id_url=product_data['id_url'],
-            scrape_date=datetime.utcnow(),
-            total_availability=product_data['total_availability'],
-            detailed_availability=product_data['detailed_availability'],
-            min_price=product_data['min_price'],
-            max_price=product_data['max_price'],
-            avg_price=product_data['avg_price']
-        )
-        session.add(scrape_data)
+        session.execute(products_upsert)
+        session.execute(insert(ScrapeData.__table__).values(history))
         session.commit()
-        logger.info("Scrape data saved successfully for product ID: %s", product_data['id_url'])
-
-    except SQLAlchemyError as e:
+    except SQLAlchemyError as exc:
         session.rollback()
-        logger.error("An error occurred while saving product data: %s", str(e))
-        raise HTTPException(status_code=500, detail="An error occurred while saving data to the database")
-    finally:
-        # Close the session if you’re not using a session manager
-        session.close()
+        logger.error("Saving a batch of %s scrapes failed (%s)", len(batch), type(exc).__name__)
+        raise HTTPException(status_code=500, detail="An error occurred while saving data to the database") from exc
+
+    logger.info("Saved %s scrape records", len(batch))

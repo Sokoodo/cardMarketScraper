@@ -32,7 +32,7 @@ Rispetta questa struttura ma se serve aggiungi cartelle.
 - Non modificare i modelli del database senza creare una migration Alembic.
 - Non modificare migration già esistenti: creane una nuova.
 - Non eseguire `alembic upgrade`/`downgrade` senza mia conferma.
-- Non eseguire query distruttive (DROP, DELETE massivi) sul database.
+- Il database è PostgreSQL. Non eseguire query distruttive o migration senza conferma.
 
 ## Scraping
 - Rispetta rate limit e pause tra le richieste: non fare richieste aggressive a Cardmarket.

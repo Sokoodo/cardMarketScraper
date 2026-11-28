@@ -1,11 +1,18 @@
-# Test your FastAPI endpoints
+@base = http://127.0.0.1:8000
 
-POST http://127.0.0.1:8001/api/scrape?product_url=https%3A%2F%2Fwww.cardmarket.com%2Fit%2FPokemon%2FProducts%2FBooster-Boxes%2FSurging-Sparks-Booster-Box%3Flanguage%3D5%26minCondition%3D2
+### Offerte live
+POST {{base}}/api/scraping/scrape?product_url=https%3A%2F%2Fwww.cardmarket.com%2Fit%2FPokemon%2FProducts%2FBooster-Boxes%2FSurging-Sparks-Booster-Box%3Flanguage%3D5%26minCondition%3D2
 Accept: application/json
 
-###
+### Offerte da una pagina salvata. Impostare file e data di acquisizione prima dell’invio.
+@observedAt = 2026-11-28T11:30:32Z
+POST {{base}}/api/scraping/scrape_html?observed_at={{observedAt}}
+Content-Type: text/html
 
-GET http://127.0.0.1:8001/
+< ./carmarket_page_samples/sealed_many_offers.html
+
+###
+GET {{base}}/
 Accept: application/json
 
 ###

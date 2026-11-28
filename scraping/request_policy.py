@@ -2,6 +2,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import ceil
+import re
 from time import monotonic, sleep
 from typing import TypeVar
 
@@ -31,8 +32,13 @@ class ScrapeStopped(ScrapeRequestError):
         self.retry_after = retry_after
 
 
-def stop_for_challenge() -> ScrapeStopped:
-    return ScrapeStopped("Cardmarket richiede una verifica CAPTCHA.", status_code=503, reason="captcha")
+def stop_for_challenge(ray_id: str = "") -> ScrapeStopped:
+    reference = f" Ray ID per l’assistenza: {ray_id}." if re.fullmatch(r"[a-zA-Z0-9-]{1,64}", ray_id) else ""
+    return ScrapeStopped(
+        "Cardmarket richiede una verifica CAPTCHA. Per importare le offerte, apri il prodotto nel browser, "
+        f"completa la verifica e invia la pagina salvata a POST /api/scraping/scrape_html.{reference}",
+        status_code=503, reason="captcha",
+    )
 
 
 def run_with_retry(operation: Callable[[], T]) -> T:
@@ -75,7 +81,7 @@ def check_http_response(
         )
 
     if challenge or headers.get("cf-mitigated", "").strip().lower() == "challenge":
-        raise stop_for_challenge()
+        raise stop_for_challenge(headers.get("cf-ray", ""))
     if status == 403 and product_page:
         raise ScrapeStopped("Cardmarket ha negato l’accesso.", status_code=502, reason="access_denied")
     if status >= 400:

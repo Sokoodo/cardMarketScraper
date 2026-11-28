@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
+from fastapi import HTTPException
 
+from scraping.request_policy import CHALLENGE_SELECTOR, CHALLENGE_TITLES
 from scraping.scraper_utilities import calculate_final_prices, sum_table_availabilities
 from scraping.scraping_selectors import ScrapingSelectorsEnum as Selectors
-
-if TYPE_CHECKING:
-    from utilities.common import ProductPartialParams
+from utilities.common import ProductPartialParams, get_url_partial_params, matches_product_url
 
 
 class ProductPageParseError(ValueError):
@@ -17,7 +16,33 @@ class ProductPageParseError(ValueError):
 
 
 def parse_product_page(html: str, product: ProductPartialParams) -> tuple[dict[str, object], str | None]:
+    return parse_offers(BeautifulSoup(html, "html.parser"), product)
+
+
+def parse_saved_product(html: bytes, product_url: str | None = None) -> dict[str, object]:
     page = BeautifulSoup(html, "html.parser")
+    title = page.title.get_text(strip=True).casefold() if page.title else ""
+    if title in CHALLENGE_TITLES or page.select_one(CHALLENGE_SELECTOR):
+        raise ProductPageParseError("Il file contiene la verifica CAPTCHA. Salva la pagina con le offerte visibili.")
+    metadata = page.find("meta", property="og:url")
+    url = metadata.get("content") if metadata else None
+    if not isinstance(url, str) or not url:
+        raise ProductPageParseError("URL del prodotto e dei filtri assente nel file (og:url).")
+    try:
+        product = get_url_partial_params(url)
+        if product_url is not None:
+            tracked_product = get_url_partial_params(product_url)
+            if not matches_product_url(url, product_url):
+                raise ProductPageParseError("Il prodotto o i filtri nel file non corrispondono all’URL richiesto.")
+            product = tracked_product
+    except HTTPException as exc:
+        raise ProductPageParseError("L’HTML non identifica un prodotto Cardmarket.") from exc
+    data, _ = parse_offers(page, product)
+    data["image"] = None
+    return data
+
+
+def parse_offers(page: BeautifulSoup, product: ProductPartialParams) -> tuple[dict[str, object], str | None]:
     heading = page.select_one(Selectors.PRODUCT_NAME.value)
     if heading is None:
         raise ProductPageParseError("Product heading not found")
@@ -31,7 +56,10 @@ def parse_product_page(html: str, product: ProductPartialParams) -> tuple[dict[s
     single = product.product_type == "Singles"
     total_availability = get_total_availability(page, single)
     price_texts, availability_texts = get_offer_texts(page)
-    average, minimum, maximum = calculate_final_prices(price_texts)
+    try:
+        average, minimum, maximum = calculate_final_prices(price_texts)
+    except ValueError as exc:
+        raise ProductPageParseError("Prezzo di un’offerta non riconosciuto.") from exc
 
     image_selector = Selectors.SINGLES_IMAGE if single else Selectors.SEALED_IMAGE
     image = page.select_one(image_selector.value)
@@ -90,7 +118,7 @@ def get_offer_texts(page: BeautifulSoup) -> tuple[list[str], list[str]]:
     for row in rows:
         prices = [price.get_text(strip=True) for price in row.select(Selectors.TABLE_PRICES.value)]
         amounts = [amount.get_text(strip=True) for amount in row.select(Selectors.TABLE_AVAILABILITIES.value)]
-        if not any(prices) or not amounts or not all(amount.isdecimal() for amount in amounts):
+        if len(prices) != 1 or not prices[0] or len(amounts) != 1 or not amounts[0].isdecimal():
             raise ProductPageParseError("An offer row is missing price or availability")
         price_texts.extend(prices)
         availability_texts.extend(amounts)

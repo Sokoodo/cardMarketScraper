@@ -1,15 +1,16 @@
 import json
 import logging
-import random
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
+from threading import Lock
 
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
@@ -22,37 +23,26 @@ from scraping.request_policy import (
     check_cooldown, check_http_response, run_with_retry, stop_for_challenge,
 )
 from scraping.scraping_selectors import ScrapingSelectorsEnum as Selectors
-from utilities.common import ProductPartialParams
-from fake_useragent import UserAgent
+from utilities.common import ProductPartialParams, matches_product_url
 
 logging.basicConfig(level=logging.INFO)
 
 PAGE_LOAD_TIMEOUT = 30
 OFFER_TIMEOUT = 10
+INTERACTIVE_TIMEOUT = 120
+INTERACTIVE_BROWSER = os.getenv("CARDMARKET_INTERACTIVE") == "1"
+_browser_in_use = Lock()
 IMAGE_TIMEOUT = (5, 15)
 TRANSIENT_NAVIGATION_ERRORS = (
     "net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_CLOSED", "net::ERR_TIMED_OUT", "net::ERR_CONNECTION_TIMED_OUT",
 )
 
-ua = UserAgent()
-user_agents = [
-    ua.random,
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:55.0) Gecko/20100101 Firefox/55.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Edge/91.0.864.59"
-]
-
-
-def get_random_user_agent():
-    return random.choice(user_agents)
-
 
 def setup_driver() -> webdriver.Chrome:
-    user_agent = get_random_user_agent()
     options = Options()
-    options.add_argument("--headless=new")
+    if not INTERACTIVE_BROWSER:
+        options.add_argument("--headless=new")
     options.add_argument("--window-size=1920,1080")
-    options.add_argument(f"user-agent={user_agent}")
     options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
     return webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
 
@@ -60,6 +50,17 @@ def setup_driver() -> webdriver.Chrome:
 @contextmanager
 def open_product_browser() -> Iterator[webdriver.Chrome]:
     check_cooldown()
+    if not _browser_in_use.acquire(blocking=False):
+        raise ScrapeStopped("È già in corso uno scraping.", status_code=409, reason="browser_busy")
+    try:
+        with chrome_session() as driver:
+            yield driver
+    finally:
+        _browser_in_use.release()
+
+
+@contextmanager
+def chrome_session() -> Iterator[webdriver.Chrome]:
     with measure("chrome_start"):
         try:
             driver = setup_driver()
@@ -77,8 +78,11 @@ def fetch_product_data(
     product_data: ProductPartialParams, *, download_image: bool = True, driver: webdriver.Chrome | None = None
 ) -> dict[str, object]:
     check_cooldown()
-    with (open_product_browser() if driver is None else nullcontext(driver)) as active_driver:
-        html = load_product_page(active_driver, product_data.url)
+    try:
+        with (open_product_browser() if driver is None else nullcontext(driver)) as active_driver:
+            html = load_product_page(active_driver, product_data.url)
+    except (InvalidSessionIdException, NoSuchWindowException) as exc:
+        raise ScrapeStopped("La finestra di Chrome è stata chiusa.", status_code=409, reason="browser_closed") from exc
 
     try:
         with measure("parse_html"):
@@ -88,24 +92,49 @@ def fetch_product_data(
         raise
 
     result["image"] = get_product_image(image_url) if download_image else None
-    logging.info(f"Product data: {result}")
+    logging.info("Parsed product %s", product_data.product_name)
     return result
 
 
 def load_product_page(driver: webdriver.Chrome, url: str) -> str:
     driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
-    run_with_retry(lambda: navigate_product_page(driver, url))
     complete_offer = (
         f"{Selectors.OFFER_ROWS.value}"
         f":has({Selectors.TABLE_PRICES.value}):has({Selectors.TABLE_AVAILABILITIES.value})"
     )
     try:
+        run_with_retry(lambda: navigate_product_page(driver, url))
         with measure("offer_wait"):
             WebDriverWait(driver, OFFER_TIMEOUT).until(lambda browser: product_page_ready(browser, complete_offer))
+    except ScrapeStopped as exc:
+        if exc.reason != "captcha" or not INTERACTIVE_BROWSER:
+            raise
+        logging.info("Completa la verifica nella finestra Chrome entro %s secondi.", INTERACTIVE_TIMEOUT)
+        try:
+            with measure("manual_verification"):
+                WebDriverWait(driver, INTERACTIVE_TIMEOUT, poll_frequency=1).until(
+                    lambda browser: verified_offers_ready(browser, complete_offer)
+                )
+        except TimeoutException:
+            raise exc from None
     except TimeoutException as exc:
         raise ScrapeRequestError("Tabella delle offerte non disponibile entro il timeout.", status_code=504) from exc
     with measure("html_snapshot"):
+        if not matches_product_url(driver.current_url, url):
+            raise ScrapeStopped("Il prodotto o i filtri in Chrome sono cambiati.", status_code=409, reason="url_changed")
         return driver.page_source
+
+
+def verified_offers_ready(driver: webdriver.Chrome, complete_offer: str) -> bool:
+    state = get_page_state(driver, complete_offer)
+    status, headers = main_document_response(driver)
+    try:
+        check_http_response(status, headers, product_page=True, challenge=state == "challenge")
+    except ScrapeStopped as exc:
+        if exc.reason == "captcha":
+            return False
+        raise
+    return state == "ready"
 
 
 def navigate_product_page(driver: webdriver.Chrome, url: str) -> None:
@@ -168,10 +197,7 @@ def get_product_image(image_url: str | None) -> bytes | None:
         logging.warning("Image element not found")
         return None
 
-    headers = {
-        "User-Agent": get_random_user_agent(),
-        "Referer": "https://www.cardmarket.com/it/Pokemon",
-    }
+    headers = {"User-Agent": "cardMarketScraper/1.0"}
     try:
         content = run_with_retry(lambda: download_product_image(image_url, headers))
     except ScrapeStopped:

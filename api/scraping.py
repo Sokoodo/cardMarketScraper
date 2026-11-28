@@ -1,7 +1,8 @@
-from fastapi import APIRouter, HTTPException
-import asyncio
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 import random
 import logging
+from time import sleep
 
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from database.db_operations import (
     ProductBatch, get_product_urls_with_images, get_recent_scrape_urls, save_product_batch, save_product_data,
 )
 from scraping.measurement import ScrapeProfile, measure, profile_batch
+from scraping.product_parser import ProductPageParseError, parse_saved_product
 from scraping.request_policy import ScrapeRequestError, ScrapeStopped
 from scraping.scraper import fetch_product_data, open_product_browser
 from utilities.common import get_url_partial_params, get_product_urls, get_product_urls_by_product_type
@@ -19,6 +21,7 @@ from utilities.common import get_url_partial_params, get_product_urls, get_produ
 router = APIRouter()
 RECENT_SCRAPE_WINDOW = timedelta(hours=1)
 SCRAPE_BATCH_SIZE = 10
+MAX_HTML_BYTES = 8 * 1024 * 1024
 
 
 @router.get("/programmatic_scraping")
@@ -63,8 +66,41 @@ async def scrape_sealed():
         session.close()
 
 
+def scrape_http_error(exc: ScrapeRequestError) -> HTTPException:
+    retry_after = exc.retry_after if isinstance(exc, ScrapeStopped) else None
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+    return HTTPException(status_code=exc.status_code, detail=str(exc), headers=headers)
+
+
+def save_html_capture(html: bytes, observed_at: datetime, product_url: str | None) -> dict[str, str]:
+    try:
+        data = parse_saved_product(html, product_url)
+    except ProductPageParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with SessionLocal() as session:
+        save_product_batch(session, {data["id_url"]: (observed_at, data)}, skip_existing=True)
+    return {"message": f"Salvataggio di {data['title']} avvenuto con successo!", "product_url": data["id_url"]}
+
+
+@router.post("/scrape_html", openapi_extra={"requestBody": {
+    "required": True, "content": {"text/html": {"schema": {"type": "string"}}},
+}})
+async def scrape_html(request: Request, observed_at: datetime, product_url: str | None = None) -> dict[str, str]:
+    if observed_at.tzinfo is None or observed_at > datetime.now(timezone.utc):
+        raise HTTPException(status_code=422, detail="Indica la data di acquisizione con fuso orario, non futura.")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "text/html":
+        raise HTTPException(status_code=415, detail="Invia il file HTML con Content-Type: text/html.")
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > MAX_HTML_BYTES:
+            raise HTTPException(status_code=413, detail="Il file HTML supera 8 MiB.")
+        content.extend(chunk)
+    observed_utc = observed_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return await run_in_threadpool(save_html_capture, bytes(content), observed_utc, product_url)
+
+
 @router.post("/scrape")
-async def scrape_product(product_url: str) -> dict[str, str]:
+def scrape_product(product_url: str) -> dict[str, str]:
     session = SessionLocal()
     try:
         partial_params = get_url_partial_params(product_url)
@@ -79,9 +115,10 @@ async def scrape_product(product_url: str) -> dict[str, str]:
         raise e
 
     except ScrapeRequestError as exc:
-        retry_after = exc.retry_after if isinstance(exc, ScrapeStopped) else None
-        headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
-        raise HTTPException(status_code=exc.status_code, detail=str(exc), headers=headers) from exc
+        raise scrape_http_error(exc) from exc
+
+    except ProductPageParseError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     except Exception as e:
         logging.error(e)
@@ -94,10 +131,10 @@ async def scrape_product(product_url: str) -> dict[str, str]:
 @router.post("/scrape_bulk")
 async def scrape_bulk_products(product_urls: List[str]) -> dict[str, object]:
     with profile_batch(len(product_urls)) as profile:
-        return await run_scrape_bulk(product_urls, profile)
+        return await run_in_threadpool(run_scrape_bulk, product_urls, profile)
 
 
-async def run_scrape_bulk(product_urls: list[str], profile: ScrapeProfile) -> dict[str, object]:
+def run_scrape_bulk(product_urls: list[str], profile: ScrapeProfile) -> dict[str, object]:
     if not product_urls:
         return {"results": []}
 
@@ -140,6 +177,8 @@ async def run_scrape_bulk(product_urls: list[str], profile: ScrapeProfile) -> di
                         batch_stop = {"reason": exc.reason, "message": str(exc), "retry_after_seconds": exc.retry_after}
                         profile.stop_reason = exc.reason
                         break
+                except ProductPageParseError as exc:
+                    results_by_url[product_url] = {"product_url": product_url, "status": "error", "message": str(exc)}
                 except Exception:
                     results_by_url[product_url] = {
                         "product_url": product_url, "status": "error", "message": "An unexpected error occurred",
@@ -150,7 +189,7 @@ async def run_scrape_bulk(product_urls: list[str], profile: ScrapeProfile) -> di
                     if len(batch) >= SCRAPE_BATCH_SIZE:
                         results_by_url.update(flush_product_batch(session, batch))
                 with measure("rate_limit_wait"):
-                    await asyncio.sleep(random.uniform(2, 4))
+                    sleep(random.uniform(2, 4))
         finally:
             results_by_url.update(flush_product_batch(session, batch))
             profile.saved_urls = sum(result["status"] == "success" for result in results_by_url.values()) - len(recent_urls)

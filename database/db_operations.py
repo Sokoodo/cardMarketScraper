@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 
 from database.models.models import Product, ScrapeData
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
@@ -34,7 +34,7 @@ def save_product_data(session: Session, product_data: dict) -> None:
     save_product_batch(session, {product_data["id_url"]: (scrape_date, product_data)})
 
 
-def save_product_batch(session: Session, batch: ProductBatch) -> None:
+def save_product_batch(session: Session, batch: ProductBatch, *, skip_existing: bool = False) -> None:
     if not batch:
         return
 
@@ -81,11 +81,18 @@ def save_product_batch(session: Session, batch: ProductBatch) -> None:
 
     try:
         session.execute(products_upsert)
-        session.execute(insert(ScrapeData.__table__).values(history))
+        if skip_existing:
+            # The upsert holds the product row lock until commit, including on conflict.
+            keys = [(row["product_id_url"], row["scrape_date"]) for row in history]
+            columns = (ScrapeData.product_id_url, ScrapeData.scrape_date)
+            existing = set(session.execute(select(*columns).where(tuple_(*columns).in_(keys))))
+            history = [row for row in history if (row["product_id_url"], row["scrape_date"]) not in existing]
+        if history:
+            session.execute(insert(ScrapeData.__table__).values(history))
         session.commit()
     except SQLAlchemyError as exc:
         session.rollback()
         logger.error("Saving a batch of %s scrapes failed (%s)", len(batch), type(exc).__name__)
         raise HTTPException(status_code=500, detail="An error occurred while saving data to the database") from exc
 
-    logger.info("Saved %s scrape records", len(batch))
+    logger.info("Saved %s scrape records", len(history))

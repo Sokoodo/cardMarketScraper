@@ -25,26 +25,31 @@ def encode_product_image(image_binary: bytes) -> str | None:
     return None
 
 
-def get_url_partial_params(product_url: str):
+def get_url_partial_params(product_url: str) -> ProductPartialParams:
     try:
         parsed_url = urlparse(product_url)
-        path_parts = parsed_url.path.strip('/').split('/')
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="URL Cardmarket non valido.") from exc
+    parts = parsed_url.path.strip("/").split("/")
+    if (parsed_url.scheme != "https" or parsed_url.netloc.lower() not in {"www.cardmarket.com", "cardmarket.com"}
+            or len(parts) < 5 or parts[2] != "Products" or not all(parts)
+            or len(parts) != (6 if parts[3] == "Singles" else 5)):
+        raise HTTPException(status_code=400, detail="È richiesto l’URL HTTPS di un prodotto Cardmarket.")
+    query = parse_qs(parsed_url.query)
+    return ProductPartialParams(
+        product_url, "/".join(parts[4:]), parts[3], query.get("language", [""])[0],
+        query.get("minCondition", [""])[0], parts[1],
+    )
 
-        tcg = path_parts[1]
-        product_category = path_parts[3]
-        if product_category == "Singles":
-            product = f"{path_parts[4]}/{path_parts[5]}"
-        else:
-            product = path_parts[4]
 
-        query_params = parse_qs(parsed_url.query)
-        language = query_params.get("language", [""])[0]
-        condition = query_params.get("minCondition", ["2"])[0]
-
-        partial_params = ProductPartialParams(product_url, product, product_category, language, condition, tcg)
-        return partial_params
-    except Exception as e:
-        raise HTTPException(status_code=400, detail="Invalid URL format")
+def matches_product_url(observed_url: str, requested_url: str) -> bool:
+    try:
+        get_url_partial_params(observed_url)
+    except HTTPException:
+        return False
+    observed, requested = urlparse(observed_url), urlparse(requested_url)
+    return (observed.path.rstrip("/") == requested.path.rstrip("/")
+            and parse_qs(observed.query, keep_blank_values=True) == parse_qs(requested.query, keep_blank_values=True))
 
 
 def get_product_urls(sess):

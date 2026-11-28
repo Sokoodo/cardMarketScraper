@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+import re
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.wait import WebDriverWait
@@ -8,12 +9,14 @@ from selenium.webdriver.support import expected_conditions as EC
 def calculate_final_prices(price_texts: Iterable[str]) -> tuple[float, float, float]:
     prices = []
     for text in price_texts:
-        try:
-            price_text = text.replace(".", "").replace(",", ".").replace("€", "").strip()
-            price = float(price_text)
-            prices.append(price)
-        except ValueError:
-            continue
+        value = text.strip().removeprefix("€").removesuffix("€").strip()
+        if re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?:,[0-9]{2})?", value):
+            value = value.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{2})?", value):
+            value = value.replace(",", "")
+        else:
+            raise ValueError("Invalid EUR price")
+        prices.append(float(value))
 
     if not prices:
         return 0, 0, 0  # No valid prices available
@@ -36,7 +39,7 @@ def calculate_final_prices(price_texts: Iterable[str]) -> tuple[float, float, fl
     return round(final_average_price, 2), round(minimum_price, 2), round(max_price, 2)
 
 
-def filter_prices(prices, initial_average):
+def filter_prices(prices: list[float], initial_average: float) -> list[float]:
     return [price for price in prices if (1 / 9) * initial_average <= price <= 5 * initial_average]
 
 

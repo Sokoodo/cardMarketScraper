@@ -25,3 +25,5 @@ migrations/versions
 alembic.ini
 config.py
 environment.env
+
+carmarket_page_samples

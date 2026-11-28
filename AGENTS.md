@@ -24,7 +24,8 @@ Rispetta questa struttura ma se serve aggiungi cartelle.
 - Non installare pacchetti globalmente.
 
 ## Git
-- Lavora su `main` ma non fare commit, push, merge o rebase senza mia conferma esplicita.
+- Questo è un progetto personale: puoi lavorare direttamente su `main`.
+- Non fare push, force push o `git reset --hard` senza mia conferma.
 - Non committare `.env`, `.venv`, `venv`.
 
 ## Database e migration
